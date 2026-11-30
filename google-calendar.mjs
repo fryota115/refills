@@ -1,5 +1,6 @@
 import { canRead, canWrite, googleAPI, googleEventKey, GoogleReadError, normalizeEvent, projectGoogleEvent } from "./google-api.mjs";
 import { googleOAuth, isGoogleClientID, requestGoogleToken, revokeGoogleToken } from "./google-auth.mjs";
+import { managedGoogleKey } from "./storage.mjs";
 import { matchesGoogleDeletion, queueGoogleChange, queueSeriesDeletion, readGoogleSeries,
   retryConflict, retryTime, sendGoogleChange } from "./google-writes.mjs";
 
@@ -60,6 +61,21 @@ export class GoogleCalendarReader {
       this.clientId = clientId;
       this.#rememberedGoogle = await this.#store.usesGoogleByDefault();
     }
+  }
+
+  async attachManagedAccount(profile, range, { offline = false } = {}) {
+    const key = managedGoogleKey(profile.sub);
+    const [saved, jobs] = await Promise.all([this.#store.read(key), this.#store.outbox(key)]);
+    this.#session = { key, email: profile.email, writeGranted: true, expiresAt: Infinity, token: "" };
+    this.#profile = { selected: saved?.selected, snapshots: saved?.snapshots ?? new Map(),
+      calendars: offline ? saved?.calendars ?? [] : [], catalogReady: offline && !!saved?.calendars,
+      lastRead: saved?.lastRead, lastWrite: saved?.lastWrite, destination: saved?.destination,
+      deleted: recentDeletions(saved ?? {}) };
+    this.#rememberedGoogle = !!saved?.destination;
+    this.#jobs = jobs;
+    this.status = "connected";
+    this.#onChange();
+    if (!offline) await this.refresh(range, { calendars: true, force: true });
   }
 
   async configure(value) {

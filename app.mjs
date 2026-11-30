@@ -2,8 +2,11 @@ import {
   calendars, dateOf, dayKey, eventOrder, eventsOn, monthWeeks, move, plusDays, validEvent, weekDays, weekLayout, weekdays,
 } from "./calendar.mjs";
 import { googleStore, openStorage, readPlanner, updatePlanner } from "./storage.mjs";
-import { canRead, canWrite, projectGoogleEvent } from "./google-api.mjs";
+import { canRead, canWrite, googleAPI, projectGoogleEvent } from "./google-api.mjs";
 import { GoogleCalendarReader } from "./google-calendar.mjs";
+import { backendOrigin } from "./auth-config.mjs";
+import { configuredBackend, DeviceAuthorization, openDeviceStore } from "./device-auth.mjs";
+import { importLegacyPlanner } from "./legacy-import.mjs";
 
 const app = document.querySelector("#app");
 const main = document.querySelector("#main");
@@ -27,7 +30,13 @@ const labels = { tasks: "タスク", settings: "設定" };
 const state = {
   today: dayKey(), date: dayKey(), view: "month", lastCalendar: "month", database: null, data: null,
 };
-const updates = "BroadcastChannel" in window ? new BroadcastChannel("hibi-techou-updates") : null;
+let updates;
+const accountUpdates = backendOrigin && "BroadcastChannel" in window ? new BroadcastChannel("hibi-techou-device") : null;
+let authorization;
+let authBusy = false;
+let authError = "";
+let offlineAccount = false;
+let accountGeneration = 0;
 let noticeTimer;
 let google;
 let waitingWorker;
@@ -299,6 +308,9 @@ function googleSettings() {
             (job.error || "送信待ち")) + '</small></span>' +
           (job.conflict !== undefined ? '<button class="button" type="button" data-action="google-conflict" data-id="' +
             escape(job.mutation) + '">確認</button>' : "") + "</div>").join("") : "");
+  } else if (authorization) {
+    controls = '<p>Googleカレンダーの認可を更新するには、Googleアカウントで再連携します。</p>' +
+      '<button class="button primary" data-action="account-relink">Googleで再認可</button>';
   } else {
     controls = '<form data-form="google-config">' +
       field("ウェブ用 OAuth クライアントID", input("clientId", "text", google.clientId, 'required autocapitalize="off" spellcheck="false"')) +
@@ -313,7 +325,10 @@ function googleSettings() {
     '<div class="setting" role="status"><span>接続状態</span><span>' + status + '</span></div>' +
     '<div class="setting"><span>予定の書き込み権限</span><span>' + (google.writeGranted ? "付与済み" : "未確認") + '</span></div>' +
     (google.email ? '<div class="setting"><span>アカウント</span><span class="google-account">' + escape(google.email) + '</span></div>' : "") +
-    controls + (google.clientId ? '<div class="setting"><button type="button" class="button danger" data-action="google-disconnect"' +
+    controls + (authorization?.profile ? '<div class="setting"><span>' + escape(authorization.profile.email) + '</span>' +
+      '<button class="button" data-action="account-logout">ログアウト・切り替え</button></div>' +
+      '<div class="setting"><button class="button" data-action="account-import">旧版の端末データを取り込む</button></div>' : "") +
+    (!authorization && google.clientId ? '<div class="setting"><button type="button" class="button danger" data-action="google-disconnect"' +
       disabled + '>' + (google.connected ? "連携を解除" : "端末内のGoogleデータを消去") + '</button></div>' : "") +
     (google.error ? '<p class="google-error" role="alert">' + escape(google.error) + "</p>" : "") + "</section>";
 }
@@ -324,6 +339,40 @@ function render() {
   bottom.innerHTML = tabs.map(([value, label]) => tabButton(value, label)).join("");
   main.innerHTML = toolbar() + (calendarTab() ? calendarScreen() : state.view === "tasks" ? taskList() : settingsScreen());
   app.removeAttribute("aria-busy");
+}
+
+function renderAccountGate() {
+  sidebar.replaceChildren();
+  bottom.replaceChildren();
+  app.removeAttribute("aria-busy");
+  const pending = authorization?.pending;
+  const disabled = authBusy ? " disabled" : "";
+  main.innerHTML = '<section class="calendar-card list-card"><h1>日々の手帖</h1>' +
+    (pending ? '<p>Googleの認可画面で許可を選び、表示されたコードをこの画面に入力してください。</p>' +
+      '<p><a class="button primary" href="' + escape(pending.authorizationUrl) +
+      '" target="_blank" rel="noopener noreferrer">Googleの認可画面を開く</a></p>' +
+      '<form data-form="account-claim">' + field("認可画面のコード", input("code", "text", "",
+        'required minlength="8" maxlength="8" autocapitalize="off" spellcheck="false" autocomplete="off"')) +
+      '<button class="button primary" type="submit"' + disabled + '>ログインを完了</button></form>' +
+      '<p><button class="button" type="button" data-action="account-start"' + disabled + '>認可をやり直す</button></p>'
+      : '<p>利用を許可されたGoogleアカウントでログインしてください。</p>' +
+        '<button class="button primary" data-action="account-start"' + disabled + '>Googleでログイン</button>') +
+    (authError ? '<p class="google-error" role="alert">' + escape(authError) + '</p>' : "") +
+    (waitingWorker ? '<p><button class="button" data-action="app-update">更新版を反映</button></p>' : "") + '</section>';
+}
+
+function lockAccount(broadcast = false) {
+  accountGeneration++;
+  state.data = null;
+  state.database?.close();
+  state.database = null;
+  google?.remoteDisconnect();
+  if (dialog.open) dialog.close();
+  dialog.replaceChildren();
+  notice.hidden = true;
+  renderAccountGate();
+  if (broadcast) accountUpdates?.postMessage("account-changed");
+  location.reload();
 }
 
 function chooseDate(key) {
@@ -344,19 +393,25 @@ function chooseTab(next) {
 }
 
 async function save(mutate, feedback) {
-  state.data = await updatePlanner(state.database, mutate);
+  const database = state.database;
+  const data = await updatePlanner(database, mutate);
+  if (database !== state.database) return;
+  state.data = data;
   updates?.postMessage("changed");
   render();
   if (feedback) announce(feedback);
 }
 
 async function refresh() {
-  if (!state.database) return;
+  const database = state.database;
+  if (!database) return;
   const today = dayKey();
   if (state.date === state.today && today !== state.today) state.date = today;
   state.today = today;
   try {
-    state.data = await readPlanner(state.database);
+    const data = await readPlanner(database);
+    if (database !== state.database) return;
+    state.data = data;
     render();
   } catch {
     announce("保存したデータを読み込めませんでした。");
@@ -535,6 +590,22 @@ async function onSubmit(event) {
   if (!form) return;
   event.preventDefault();
   const values = Object.fromEntries(new FormData(form));
+  if (form.dataset.form === "account-claim") {
+    if (!authorization || authBusy) return;
+    authBusy = true;
+    authError = "";
+    renderAccountGate();
+    try {
+      await authorization.claim(values.code.trim());
+      lockAccount(true);
+    } catch (error) {
+      authError = error.message;
+    } finally {
+      authBusy = false;
+      renderAccountGate();
+    }
+    return;
+  }
   if (form.dataset.form === "google-config") {
     const saveConfig = form.querySelector('button[type="submit"]');
     if (saveConfig.disabled) return;
@@ -603,8 +674,19 @@ async function onSubmit(event) {
 document.addEventListener("submit", onSubmit);
 document.addEventListener("click", async (event) => {
   const button = event.target.closest("button[data-action]");
-  if (!button || !state.data) return;
+  if (!button) return;
   const { action, tab, date, id, calendar } = button.dataset;
+  if (action === "app-update") { waitingWorker?.postMessage("apply-update"); return; }
+  if (action === "account-start" && authorization && !state.data && !authBusy) {
+    authBusy = true;
+    authError = "";
+    renderAccountGate();
+    try { await authorization.start(); }
+    catch (error) { authError = error.message; }
+    finally { authBusy = false; renderAccountGate(); }
+    return;
+  }
+  if (!state.data) return;
   const entry = state.data.events.find((record) => record.id === id);
   const task = state.data.tasks.find((record) => record.id === id);
   try {
@@ -647,6 +729,25 @@ document.addEventListener("click", async (event) => {
       case "close": dialog.close(); break;
       case "filter": await save((planner) => setFilter(planner, calendar)); break;
       case "google-prepare": await google?.prepare(); break;
+      case "account-relink":
+      case "account-logout":
+        if (authorization?.profile && confirm(action === "account-relink"
+          ? "Googleカレンダーに再連携します。続けますか？" : "この端末でログアウトしますか？")) {
+          button.disabled = true;
+          try { await authorization.logout(); lockAccount(true); }
+          finally { button.disabled = false; }
+        }
+        break;
+      case "account-import":
+        if (authorization?.profile && confirm("旧版が自分のデータであることを確認してください。このアカウントに予定・タスク・未送信操作をコピーし、設定を取り込みますか？")) {
+          button.disabled = true;
+          try {
+            const copied = await importLegacyPlanner(state.database, authorization.profile.sub);
+            if (copied) location.reload();
+            else announce("このアカウントにはすでに取り込んでいます。");
+          } finally { button.disabled = false; }
+        }
+        break;
       case "google-connect": await google?.connect(eventRange()); break;
       case "google-refresh": await google?.refresh(eventRange(), { calendars: true, force: true, retry: true }); break;
       case "google-conflict": {
@@ -667,7 +768,6 @@ document.addEventListener("click", async (event) => {
           await operation;
         }
         break;
-      case "app-update": waitingWorker?.postMessage("apply-update"); break;
       case "toggle-task":
         await save((planner) => {
           const stored = planner.tasks.find((record) => record.id === id);
@@ -756,14 +856,20 @@ main.addEventListener("click", (event) => {
   event.stopImmediatePropagation();
 }, true);
 
-updates?.addEventListener("message", (event) => {
-  if (event.data === "google-disconnected") google?.remoteDisconnect();
-  else if (event.data === "google-change") void google?.refresh(eventRange(), { force: true });
-  else if (event.data === "changed") void refresh();
+accountUpdates?.addEventListener("message", (event) => {
+  if (event.data === "account-changed") lockAccount();
 });
 const resumed = async () => {
   if (!state.data || document.hidden) return;
+  if (offlineAccount && navigator.onLine && authorization) {
+    try {
+      const resolved = await authorization.restore();
+      if (!resolved || resolved.profile.sub !== loadedSubject) { lockAccount(); return; }
+      if (!resolved.offline) offlineAccount = false;
+    } catch { return; }
+  }
   await refresh();
+  if (!state.data) return;
   await google?.refresh(eventRange(), { calendars: true, force: true });
 };
 document.addEventListener("visibilitychange", resumed);
@@ -773,27 +879,67 @@ setInterval(() => {
   if (state.data && google?.connected && !document.hidden) void google.refresh(eventRange(), { force: true });
 }, 30000);
 
-try {
-  state.database = await openStorage();
-  state.data = await readPlanner(state.database);
-  google = new GoogleCalendarReader({ store: googleStore(state.database), onChange: () => {
-    render();
-    if (!google.connected && dialog.hasAttribute("data-google-detail")) {
-      if (dialog.open) dialog.close();
-      dialog.replaceChildren();
-    }
-    const searchInput = dialog.querySelector('input[name="query"]');
-    if (dialog.open && searchInput) search(searchInput.value);
-  } });
-  try { await google.initialize(); }
-  catch { announce("Google連携の端末設定を読み込めませんでした。"); }
+let loadedSubject;
+async function openPlanner(subject) {
+  const generation = accountGeneration;
+  loadedSubject = subject;
+  const database = await openStorage(indexedDB, subject);
+  const data = await readPlanner(database);
+  if (generation !== accountGeneration) { database.close(); return; }
+  state.database = database;
+  state.data = data;
+  if ("BroadcastChannel" in window) {
+    updates = new BroadcastChannel(subject ? "hibi-techou-updates:" + subject : "hibi-techou-updates");
+    updates.addEventListener("message", (event) => {
+      if (!state.data) return;
+      if (event.data === "google-disconnected") google?.remoteDisconnect();
+      else if (event.data === "google-change") void google?.refresh(eventRange(), { force: true });
+      else if (event.data === "changed") void refresh();
+    });
+  }
+  google = new GoogleCalendarReader({
+    store: googleStore(state.database),
+    ...(authorization ? { api: googleAPI({ fetcher: authorization.calendarFetch }) } : {}),
+    onChange: () => {
+      if (!state.data) return;
+      render();
+      if (!google.connected && dialog.hasAttribute("data-google-detail")) {
+        if (dialog.open) dialog.close();
+        dialog.replaceChildren();
+      }
+      const searchInput = dialog.querySelector('input[name="query"]');
+      if (dialog.open && searchInput) search(searchInput.value);
+    },
+  });
   render();
-  void google.refresh(eventRange());
-} catch {
-  app.removeAttribute("aria-busy");
-  main.innerHTML = '<section class="calendar-card list-card"><h1>手帖を開けませんでした</h1>' +
-    '<p>データの保存を許可して、ページを開き直してください。</p><button type="button" class="button" id="retry">再読み込み</button></section>';
-  document.querySelector("#retry").addEventListener("click", () => location.reload());
+  if (authorization) await google.attachManagedAccount(authorization.profile, eventRange(), { offline: offlineAccount });
+  else {
+    try { await google.initialize(); render(); }
+    catch { announce("Google連携の端末設定を読み込めませんでした。"); }
+  }
+}
+
+try {
+  const backend = configuredBackend(backendOrigin);
+  if (backend) {
+    authorization = new DeviceAuthorization({ backend, store: await openDeviceStore(),
+      onInvalid: () => lockAccount(true) });
+    const restored = await authorization.restore();
+    if (restored) {
+      offlineAccount = restored.offline;
+      await openPlanner(restored.profile.sub);
+    } else renderAccountGate();
+  } else await openPlanner(undefined);
+} catch (error) {
+  if (authorization) {
+    authError = error.message || "ログイン状態を確認できませんでした。";
+    renderAccountGate();
+  } else {
+    app.removeAttribute("aria-busy");
+    main.innerHTML = '<section class="calendar-card list-card"><h1>手帖を開けませんでした</h1>' +
+      '<p>データの保存を許可して、ページを開き直してください。</p><button type="button" class="button" id="retry">再読み込み</button></section>';
+    document.querySelector("#retry").addEventListener("click", () => location.reload());
+  }
 }
 
 if ("serviceWorker" in navigator && window.isSecureContext) {
@@ -807,6 +953,7 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
     const updateBanner = () => {
       waitingWorker = navigator.serviceWorker.controller ? registration.waiting : null;
       if (waitingWorker && state.data) render();
+      else if (waitingWorker && authorization) renderAccountGate();
     };
     updateBanner();
     registration.addEventListener("updatefound", () => registration.installing?.addEventListener("statechange", updateBanner));

@@ -1,13 +1,20 @@
 import { dayKey, seed } from "./calendar.mjs";
 
-export function openStorage(factory = indexedDB) {
+export const managedGoogleKey = (subject) => JSON.stringify(["managed", subject]);
+
+export function openStorage(factory = indexedDB, subject) {
+  if (subject !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(subject)) {
+    return Promise.reject(new Error("アカウントを確認できません。"));
+  }
   return new Promise((resolve, reject) => {
-    const request = factory.open("hibi-techou", 3);
+    const request = factory.open(subject === undefined ? "hibi-techou" : "hibi-techou-account-" + subject, 3);
     let blocked = false;
     request.onupgradeneeded = ({ oldVersion }) => {
       if (oldVersion === 0) {
         const documents = request.result.createObjectStore("documents");
-        documents.put(seed(dayKey()), "planner");
+        const planner = seed(dayKey());
+        if (subject !== undefined) planner.events = [];
+        documents.put(planner, "planner");
       }
       if (oldVersion < 2) request.result.createObjectStore("google");
       if (oldVersion < 3) request.result.createObjectStore("googleOutbox");
