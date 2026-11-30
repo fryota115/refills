@@ -1,5 +1,6 @@
-import { canRead, googleAPI, projectGoogleEvent } from "./google-api.mjs";
+import { canRead, canWrite, googleAPI, googleEventKey, GoogleReadError, normalizeEvent, projectGoogleEvent } from "./google-api.mjs";
 import { googleOAuth, isGoogleClientID, requestGoogleToken, revokeGoogleToken } from "./google-auth.mjs";
+import { queueGoogleChange, retryConflict, retryTime, sendGoogleChange } from "./google-writes.mjs";
 
 function covers(snapshot, range) {
   return snapshot && snapshot.start <= range.start && snapshot.end >= range.end;
@@ -17,6 +18,7 @@ export class GoogleCalendarReader {
   #timer;
   #operation = 0;
   #selecting = false;
+  #jobs = [];
 
   clientId = "";
   status = "signed-out";
@@ -37,6 +39,11 @@ export class GoogleCalendarReader {
   get calendars() { return this.connected ? this.#profile?.calendars ?? [] : []; }
   get selected() { return this.connected ? this.#profile?.selected ?? [] : []; }
   get lastRead() { return this.connected ? this.#profile?.lastRead : undefined; }
+  get jobs() { return this.connected ? this.#jobs : []; }
+  get destinations() { return this.calendars.filter(canWrite); }
+  get destination() {
+    return this.destinations.find(({ id }) => id === this.#profile?.destination)?.id ?? "";
+  }
 
   async initialize() {
     const clientId = await this.#store.read("client");
@@ -81,11 +88,12 @@ export class GoogleCalendarReader {
       const credentials = await authorization;
       const account = await this.#api.account(credentials.token);
       const key = JSON.stringify([this.clientId, account.id]);
-      const saved = await this.#store.read(key);
+      const [saved, jobs] = await Promise.all([this.#store.read(key), this.#store.outbox(key)]);
       if (operation !== this.#operation) return;
       this.#session = { ...credentials, key, email: account.email };
       this.#profile = { selected: saved?.selected, snapshots: saved?.snapshots ?? new Map(), calendars: [],
-        catalogReady: false, lastRead: saved?.lastRead };
+        catalogReady: false, lastRead: saved?.lastRead, destination: saved?.destination };
+      this.#jobs = jobs;
       this.status = "connected";
       this.#timer = setTimeout(() => this.#expire(), Math.max(0, credentials.expiresAt - Date.now()));
       this.#onChange();
@@ -151,24 +159,88 @@ export class GoogleCalendarReader {
     }
   }
 
-  events() {
-    if (!this.connected) return [];
-    return this.calendars.filter((calendar) => this.selected.includes(calendar.id) && canRead(calendar))
-      .flatMap((calendar) => (this.#profile.snapshots.get(calendar.id)?.records ?? [])
-        .map((event) => projectGoogleEvent(this.#session.key, calendar, event)));
+  async setDestination(id) {
+    if (!this.connected || this.reading || (id && !this.destinations.some((item) => item.id === id))) return;
+    const session = this.#session;
+    const profile = { ...this.#profile, destination: id,
+      selected: id ? [...new Set([...this.selected, id])] : this.selected };
+    this.#selecting = this.reading = true;
+    this.#onChange();
+    try {
+      await this.#store.put(session.key, profile);
+      if (session === this.#session) this.#profile = profile;
+    } finally {
+      if (session === this.#session) {
+        this.#selecting = this.reading = false;
+        this.#onChange();
+      }
+    }
   }
 
-  async refresh(range, { calendars = false, force = false } = {}) {
+  async change(calendarId, entry, original, range, remove = false) {
+    const session = this.#session;
+    const calendar = this.destinations.find(({ id }) => id === calendarId);
+    if (!calendar || (original && (!original.editable || original.calendarId !== calendarId || original.account !== session.key))) {
+      throw new Error("このGoogleカレンダーに保存できません。認可と編集権限を確認してください。");
+    }
+    const jobs = await this.#store.updateOutbox(session.key, (current) => queueGoogleChange(current, calendar, entry, original, remove));
+    if (session !== this.#session) return;
+    this.#jobs = jobs;
+    this.#onChange();
+    void this.refresh(range, { force: true, queued: true });
+  }
+
+  async resolve(mutation, choice, range) {
+    if (!this.connected) return;
+    const session = this.#session;
+    const jobs = await this.#store.updateOutbox(session.key, (current) => current.flatMap((job) => {
+      if (job.mutation !== mutation || job.conflict === undefined) return [job];
+      if (choice !== "google" && !this.destinations.some(({ id }) => id === job.calendarId)) {
+        throw new Error("このGoogleカレンダーに書き込む権限がありません。");
+      }
+      if (choice !== "google" && job.conflict && job.action !== "insert" && job.conflict.restricted !== false) {
+        throw new Error("この予定はGoogle側の現在の種類では編集できません。");
+      }
+      const resolved = retryConflict(job, choice);
+      return resolved ? [resolved] : [];
+    }));
+    if (session !== this.#session) return;
+    this.#jobs = jobs;
+    this.#onChange();
+    void this.refresh(range, { force: true, queued: true });
+  }
+
+  events() {
+    if (!this.connected) return [];
+    const account = this.#session.key;
+    return this.calendars.filter(canRead).flatMap((calendar) => {
+      const jobs = this.#jobs.filter((job) => job.calendarId === calendar.id);
+      const snapshot = this.selected.includes(calendar.id) ? this.#profile.snapshots.get(calendar.id)?.records ?? [] : [];
+      const records = snapshot.filter(({ id }) => !jobs.some((job) => job.id === id))
+        .map((event) => ({ ...projectGoogleEvent(account, calendar, event), account }));
+      for (const job of jobs) {
+        if (job.action === "delete") continue;
+        const id = googleEventKey(account, calendar.id, job.id);
+        records.push({ ...job.draft, id, account, eventId: job.id, calendarId: calendar.id, calendarName: calendar.name,
+          calendar: "google", source: "google", color: calendar.color, etag: job.etag, pendingMutation: job.mutation,
+          editable: canWrite(calendar) && !job.attempts, syncStatus: job.conflict !== undefined ? "競合" : "送信待ち" });
+      }
+      return records;
+    });
+  }
+
+  async refresh(range, { calendars = false, force = false, queued = false, retry = false } = {}) {
     if (this.#selecting) return;
     if (!this.connected) {
       if (this.status === "connected") this.#expire();
       return;
     }
+    if (globalThis.navigator?.onLine === false) return;
     const previous = this.#request;
     const needsCalendars = calendars || !!previous?.calendars || !this.#profile.catalogReady;
-    if (previous && previous.range?.start === range?.start && previous.range?.end === range?.end
+    if (!queued && !retry && previous && previous.range?.start === range?.start && previous.range?.end === range?.end
         && (!needsCalendars || previous.calendars)) return;
-    if (!needsCalendars && !force && this.selected.every((id) => {
+    if (!needsCalendars && !force && !this.#jobs.length && this.selected.every((id) => {
       const snapshot = this.#profile.snapshots.get(id);
       return range && covers(snapshot, range) && Date.now() - snapshot.readAt < 60000;
     })) {
@@ -199,17 +271,24 @@ export class GoogleCalendarReader {
         const selected = (profile.selected ?? list.filter((item) => item.primary && !item.hidden).map((item) => item.id))
           .filter((id) => readable.has(id));
         const snapshots = new Map([...profile.snapshots].filter(([id]) => readable.has(id)));
-        profile = { ...profile, calendars: list, selected, snapshots, catalogReady: true };
+        const destination = profile.destination ??
+          (list.find((item) => item.primary && canWrite(item)) ?? list.find(canWrite))?.id ?? "";
+        if (destination && profile.destination === undefined && !selected.includes(destination)) selected.push(destination);
+        profile = { ...profile, calendars: list, selected, snapshots, destination, catalogReady: true };
         await this.#store.put(session.key, profile);
         if (!current()) return;
         this.#profile = profile;
         this.#onChange();
       }
 
+      await this.#flush(session, controller.signal, current, retry);
+      if (!current()) return;
+      profile = this.#profile;
       const messages = [];
-      if (range && profile.selected.length) {
+      if (range && (profile.selected.length || profile.destination)) {
         const snapshots = new Map(profile.snapshots);
-        for (const calendar of profile.calendars.filter(({ id }) => profile.selected.includes(id))) {
+        for (const calendar of profile.calendars.filter(({ id }) =>
+          profile.selected.includes(id) || profile.destination === id)) {
           try {
             const records = await this.#api.events(calendar, range, session.token, controller.signal);
             if (!current()) return;
@@ -240,6 +319,71 @@ export class GoogleCalendarReader {
     }
   }
 
+  async #flush(session, signal, current, retry) {
+    const flush = async () => {
+      if (!current()) return;
+      const initial = await this.#store.outbox(session.key);
+      if (!current()) return;
+      this.#jobs = initial;
+      for (const candidate of initial) {
+        if (!current()) return;
+        if (candidate.conflict !== undefined || (candidate.blocked && !retry) || candidate.retryAt > Date.now()) continue;
+        const calendar = this.destinations.find(({ id }) => id === candidate.calendarId);
+        if (!calendar) {
+          await this.#updateJob(session, candidate, { blocked: true, error: "Googleカレンダーの編集権限を確認してください。" });
+          continue;
+        }
+        let job;
+        const claimed = await this.#store.updateOutbox(session.key, (jobs) => jobs.map((item) => {
+          if (item.mutation !== candidate.mutation) return item;
+          job = { ...item, attempts: item.attempts + 1, error: "", blocked: false };
+          return job;
+        }));
+        if (!current()) return;
+        this.#jobs = claimed;
+        if (!job) continue;
+        try {
+          const result = await sendGoogleChange(this.#api, calendar, job, session.token, signal);
+          if (!current()) return;
+          const remote = normalizeEvent(result.remote, calendar.timeZone);
+          if (result.conflict) {
+            await this.#updateJob(session, job, {
+              conflict: remote ?? (result.remote ? { restricted: true, title: result.remote.summary || "Googleの予定" } : null),
+              error: "Google側にも変更があります。",
+            });
+            continue;
+          }
+          if (job.action !== "delete" && !remote) throw new GoogleReadError("Googleへの反映結果を確認できませんでした。");
+          const snapshots = new Map(this.#profile.snapshots);
+          const previous = snapshots.get(calendar.id);
+          const records = (previous?.records ?? []).filter(({ id }) => id !== job.id);
+          if (remote) records.push(remote);
+          snapshots.set(calendar.id, { ...previous, records });
+          const selected = job.action === "insert" ? [...new Set([...this.selected, calendar.id])] : this.selected;
+          const profile = { ...this.#profile, snapshots, selected };
+          await this.#store.put(session.key, profile);
+          if (!current()) return;
+          this.#profile = profile;
+          await this.#updateJob(session, job, null);
+        } catch (error) {
+          if (!current()) return;
+          if (error.reauthorize) throw error;
+          const temporary = error.retryable !== false;
+          await this.#updateJob(session, job, { error: error.message || "Googleに変更を送信できませんでした。",
+            blocked: !temporary, retryAt: temporary ? retryTime(job, error) : 0 });
+        }
+      }
+    };
+    if (globalThis.navigator?.locks) await navigator.locks.request("hibi-techou-google:" + session.key, { signal }, flush);
+    else await flush();
+  }
+
+  async #updateJob(session, existing, changes) {
+    const jobs = await this.#store.updateOutbox(session.key, (current) => current.flatMap((job) =>
+      job.mutation !== existing.mutation ? [job] : changes ? [{ ...job, ...changes }] : []));
+    if (session === this.#session) this.#jobs = jobs;
+  }
+
   #reset(status) {
     ++this.#operation;
     clearTimeout(this.#timer);
@@ -247,6 +391,7 @@ export class GoogleCalendarReader {
     this.#request = null;
     this.#session = undefined;
     this.#profile = undefined;
+    this.#jobs = [];
     this.#selecting = false;
     this.status = status;
     this.reading = false;

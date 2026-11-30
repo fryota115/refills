@@ -1,8 +1,8 @@
 const cachePrefix = "hibi-techou-shell-";
-const cacheName = cachePrefix + "3";
+const cacheName = cachePrefix + "4";
 const appFiles = [
   "./", "styles.css", "app.mjs", "calendar.mjs", "storage.mjs",
-  "google-auth.mjs", "google-api.mjs", "google-calendar.mjs",
+  "google-auth.mjs", "google-api.mjs", "google-calendar.mjs", "google-writes.mjs",
   "manifest.webmanifest", "icon-192.png", "icon-512.png",
 ].map((file) => new URL(file, self.registration.scope).href);
 

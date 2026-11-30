@@ -1,7 +1,7 @@
-const readScopes = [
+const requiredScopes = [
   "openid",
   "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
-  "https://www.googleapis.com/auth/calendar.events.readonly",
+  "https://www.googleapis.com/auth/calendar.events",
 ];
 const gisURL = "https://accounts.google.com/gsi/client";
 let loading;
@@ -49,14 +49,14 @@ export function requestGoogleToken(oauth, clientId) {
     const fail = (message) => { clearTimeout(timeout); reject(new Error(message)); };
     try {
       const client = oauth.initTokenClient({
-        client_id: clientId, scope: [...readScopes, "email"].join(" "), include_granted_scopes: false,
+        client_id: clientId, scope: [...requiredScopes, "email"].join(" "), include_granted_scopes: false,
         error_callback: ({ type } = {}) => fail(popupError(type)),
         callback: (result = {}) => {
-          if (result.error === "access_denied") return fail("Googleカレンダーの読み取りが許可されませんでした。");
+          if (result.error === "access_denied") return fail("Googleカレンダーの連携が許可されませんでした。");
           if (result.error) return fail(popupError());
           const seconds = Number(result.expires_in);
-          if (!oauth.hasGrantedAllScopes(result, ...readScopes)) {
-            return fail("Googleカレンダーの一覧と予定の読み取り権限を許可してください。");
+          if (!oauth.hasGrantedAllScopes(result, ...requiredScopes)) {
+            return fail("Googleカレンダーの一覧と予定の読み書き権限を許可してください。");
           }
           if (typeof result.access_token !== "string" || !result.access_token || !Number.isFinite(seconds) || seconds <= 0) {
             return fail("Googleの認可を確認できませんでした。");

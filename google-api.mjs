@@ -2,6 +2,7 @@ import { dateOf, dayKey, plusDays } from "./calendar.mjs";
 
 const calendarBase = "https://www.googleapis.com/calendar/v3";
 const userInfo = "https://openidconnect.googleapis.com/v1/userinfo";
+const eventFields = "id,status,summary,location,description,start,end,etag,updated,iCalUID,recurringEventId,originalStartTime,eventType,locked,extendedProperties(private)";
 const waitFor = (ms, signal) => new Promise((resolve, reject) => {
   signal?.throwIfAborted();
   const cancel = () => { clearTimeout(timer); reject(signal.reason); };
@@ -13,38 +14,47 @@ const waitFor = (ms, signal) => new Promise((resolve, reject) => {
 });
 
 export class GoogleReadError extends Error {
-  constructor(message, status = 0, reason = "") {
+  constructor(message, status = 0, reason = "", retryAfter = 0) {
     super(message);
     this.status = status;
     this.reason = reason;
+    this.retryAfter = retryAfter;
   }
 
   get reauthorize() {
     return this.status === 401 || this.reason === "insufficient_scope";
   }
+  get retryable() { return this.status === 0 || this.status === 429 || this.status >= 500 || this.reason === "limited"; }
 }
 
 export function googleAPI({ fetcher = globalThis.fetch.bind(globalThis), wait = waitFor } = {}) {
-  async function read(url, token, signal) {
-    for (let attempt = 0; attempt < 3; attempt++) {
+  async function read(url, token, signal, { method = "GET", body, etag } = {}) {
+    const attempts = method === "GET" ? 3 : 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
       signal?.throwIfAborted();
       let response;
       try {
+        const headers = { Authorization: "Bearer " + token, Accept: "application/json" };
+        if (body) headers["Content-Type"] = "application/json";
+        if (etag) headers["If-Match"] = etag;
+        const timeout = AbortSignal.timeout(20000);
         response = await fetcher(url, {
-          method: "GET", headers: { Authorization: "Bearer " + token, Accept: "application/json" },
-          signal, cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+          method, headers, body: body ? JSON.stringify(body) : undefined,
+          signal: signal ? (AbortSignal.any?.([signal, timeout]) ?? signal) : timeout,
+          cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
         });
       } catch (error) {
         if (signal?.aborted || error.name === "AbortError") throw error;
-        if (attempt < 2 && globalThis.navigator?.onLine !== false) {
+        if (attempt + 1 < attempts && globalThis.navigator?.onLine !== false) {
           await wait(350 * 2 ** attempt, signal);
           continue;
         }
         throw new GoogleReadError("Googleに接続できません。通信が戻ってから再取得してください。");
       }
       if (response.ok) {
+        if (response.status === 204 || method === "DELETE") return null;
         try { return await response.json(); }
-        catch { throw new GoogleReadError("Googleの応答を読み込めませんでした。", response.status); }
+        catch { throw new GoogleReadError("Googleの応答を読み込めませんでした。"); }
       }
       let details;
       try { details = (await response.json())?.error; } catch { /* The HTTP status is sufficient. */ }
@@ -53,12 +63,12 @@ export function googleAPI({ fetcher = globalThis.fetch.bind(globalThis), wait = 
       const scopeRejected = response.status === 403 && reasons.some((reason) =>
         ["insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"].includes(reason));
       if (response.status === 401 || scopeRejected) {
-        throw new GoogleReadError("Googleの読み取り権限をもう一度確認してください。", response.status,
+        throw new GoogleReadError("Googleの連携権限をもう一度確認してください。", response.status,
           scopeRejected ? "insufficient_scope" : "");
       }
-      if ((limited || response.status >= 500) && attempt < 2) {
-        const hint = response.headers.get("Retry-After");
-        const delay = hint && (/^\d+$/.test(hint) ? Number(hint) * 1000 : Date.parse(hint) - Date.now());
+      const hint = response.headers.get("Retry-After");
+      const delay = Math.max(0, Number(hint && (/^\d+$/.test(hint) ? Number(hint) * 1000 : Date.parse(hint) - Date.now())) || 0);
+      if ((limited || response.status >= 500) && attempt + 1 < attempts) {
         const sleep = Math.max(350 * 2 ** attempt + Math.random() * 150, Number(delay) || 0);
         if (sleep <= 15000) {
           await wait(sleep, signal);
@@ -66,7 +76,7 @@ export function googleAPI({ fetcher = globalThis.fetch.bind(globalThis), wait = 
         }
       }
       throw new GoogleReadError(limited ? "Googleへのリクエストが集中しています。時間をおいて再取得してください。"
-        : "Googleカレンダーを取得できませんでした（HTTP " + response.status + "）。", response.status);
+        : "Googleカレンダーの処理に失敗しました（HTTP " + response.status + "）。", response.status, limited ? "limited" : "", delay);
     }
   }
 
@@ -118,16 +128,34 @@ export function googleAPI({ fetcher = globalThis.fetch.bind(globalThis), wait = 
     },
 
     async events(calendar, range, token, signal) {
-      if (!calendar.id || [".", ".."].includes(calendar.id)) throw new GoogleReadError("GoogleカレンダーのIDを確認できません。");
       // Date-only events are filtered in the Google calendar's zone. The wider query lets the
       // local display decide whether the returned civil days intersect the selected period.
       const midnight = (key) => new Date(dateOf(key).setHours(0, 0, 0, 0)).toISOString();
-      const events = await pages("/calendars/" + encodeURIComponent(calendar.id) + "/events", {
+      const events = await pages(eventPath(calendar.id), {
         singleEvents: "true", showDeleted: "false", maxResults: "250",
         timeMin: midnight(plusDays(range.start, -2)), timeMax: midnight(plusDays(range.end, 2)),
-        fields: "nextPageToken,items(id,status,summary,location,description,start,end,etag,updated,iCalUID,recurringEventId,originalStartTime)",
+        fields: "nextPageToken,items(" + eventFields + ")",
       }, token, signal);
       return events.map((event) => normalizeEvent(event, calendar.timeZone)).filter(Boolean);
+    },
+
+    getEvent(calendar, id, token, signal) {
+      const url = new URL(calendarBase + eventPath(calendar.id, id));
+      url.searchParams.set("fields", eventFields);
+      return read(url, token, signal);
+    },
+
+    writeEvent(calendar, job, token, signal) {
+      const creating = job.action === "insert";
+      const method = { insert: "POST", patch: "PATCH", delete: "DELETE" }[job.action];
+      const url = new URL(calendarBase + eventPath(calendar.id, creating ? undefined : job.id));
+      if (method !== "DELETE") url.searchParams.set("fields", eventFields);
+      if (!creating && !job.etag) throw new GoogleReadError("Google側の版情報がありません。再取得してください。", 400);
+      const body = method === "DELETE" ? undefined : {
+        ...job.body, ...(creating ? { id: job.id } : {}),
+        extendedProperties: { private: { refillsMutation: job.mutation } },
+      };
+      return read(url, token, signal, { method, body, etag: creating ? undefined : job.etag });
     },
   };
 }
@@ -135,6 +163,14 @@ export function googleAPI({ fetcher = globalThis.fetch.bind(globalThis), wait = 
 const string = (value) => typeof value === "string" ? value : "";
 const civilDay = (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && dayKey(dateOf(value)) === value;
 export const canRead = (calendar) => ["reader", "writerWithoutPrivateAccess", "writer", "owner"].includes(calendar.role);
+export const canWrite = (calendar) => ["writerWithoutPrivateAccess", "writer", "owner"].includes(calendar.role);
+
+function eventPath(calendar, event) {
+  if (!calendar || [".", ".."].includes(calendar) || [".", "..", ""].includes(event)) {
+    throw new GoogleReadError("GoogleのIDを確認できません。", 400);
+  }
+  return "/calendars/" + encodeURIComponent(calendar) + "/events" + (event === undefined ? "" : "/" + encodeURIComponent(event));
+}
 
 function instant(time, calendarZone) {
   const value = string(time?.dateTime);
@@ -160,8 +196,8 @@ function instant(time, calendarZone) {
   return NaN;
 }
 
-function normalizeEvent(event, calendarZone) {
-  if (event.status === "cancelled") return null;
+export function normalizeEvent(event, calendarZone) {
+  if (!event || event.status === "cancelled" || typeof event.id !== "string") return null;
   const start = event.start;
   const end = event.end;
   const allDay = civilDay(start?.date) && civilDay(end?.date);
@@ -176,18 +212,24 @@ function normalizeEvent(event, calendarZone) {
     location: string(event.location), notes: string(event.description), etag: string(event.etag), updated: string(event.updated),
     iCalUID: string(event.iCalUID), recurringEventId: string(event.recurringEventId),
     originalStartTime: string(event.originalStartTime?.dateTime) || string(event.originalStartTime?.date),
+    startSource: start, endSource: end,
+    restricted: event.locked === true || !!(event.eventType && event.eventType !== "default"),
   };
 }
 
 const time = (date) => [date.getHours(), date.getMinutes()].map((part) => String(part).padStart(2, "0")).join(":");
+export const googleEventKey = (account, calendar, event) => "google:" + JSON.stringify([account, calendar, event]);
 
 export function projectGoogleEvent(account, calendar, event) {
   const start = event.allDay ? null : new Date(event.start);
   const end = event.allDay ? null : new Date(event.end);
   return {
-    id: "google:" + JSON.stringify([account, calendar.id, event.id]), source: "google",
+    id: googleEventKey(account, calendar.id, event.id), source: "google",
     calendar: "google", calendarName: calendar.name, calendarId: calendar.id, color: calendar.color, eventId: event.id,
     title: event.title, location: event.location, notes: event.notes, allDay: event.allDay,
+    etag: event.etag, recurringEventId: event.recurringEventId,
+    startSource: event.startSource, endSource: event.endSource,
+    editable: canWrite(calendar) && !!event.etag && event.restricted === false,
     startDate: start ? dayKey(start) : event.start,
     endDate: end ? dayKey(end) : plusDays(event.end, -1),
     startTime: start ? time(start) : "", endTime: end ? time(end) : "",

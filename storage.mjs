@@ -2,7 +2,7 @@ import { dayKey, seed } from "./calendar.mjs";
 
 export function openStorage(factory = indexedDB) {
   return new Promise((resolve, reject) => {
-    const request = factory.open("hibi-techou", 2);
+    const request = factory.open("hibi-techou", 3);
     let blocked = false;
     request.onupgradeneeded = ({ oldVersion }) => {
       if (oldVersion === 0) {
@@ -10,6 +10,7 @@ export function openStorage(factory = indexedDB) {
         documents.put(seed(dayKey()), "planner");
       }
       if (oldVersion < 2) request.result.createObjectStore("google");
+      if (oldVersion < 3) request.result.createObjectStore("googleOutbox");
     };
     request.onsuccess = () => {
       const database = request.result;
@@ -56,12 +57,33 @@ export function updatePlanner(database, mutate) {
 }
 
 export function googleStore(database) {
+  const read = (table, key) => new Promise((resolve, reject) => {
+    const request = database.transaction(table).objectStore(table).get(key);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
   return {
-    read(key) {
+    read: (key) => read("google", key),
+    outbox: async (key) => (await read("googleOutbox", key)) ?? [],
+    updateOutbox(key, change) {
       return new Promise((resolve, reject) => {
-        const request = database.transaction("google").objectStore("google").get(key);
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
+        const transaction = database.transaction("googleOutbox", "readwrite");
+        const store = transaction.objectStore("googleOutbox");
+        const request = store.get(key);
+        let result;
+        let failure;
+        request.onsuccess = () => {
+          try {
+            result = change(request.result ?? []);
+            if (result.length) store.put(result, key);
+            else store.delete(key);
+          } catch (error) {
+            failure = error;
+            transaction.abort();
+          }
+        };
+        transaction.oncomplete = () => resolve(result);
+        transaction.onabort = () => reject(failure || transaction.error || new Error("変更を端末に保存できませんでした。"));
       });
     },
     put(key, value) {
