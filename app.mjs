@@ -32,6 +32,7 @@ let noticeTimer;
 let google;
 let waitingWorker;
 let editingGoogle;
+let viewingGoogle;
 
 const escape = (value) => String(value).replace(/[&<>"']/g, (character) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
@@ -272,15 +273,19 @@ function googleSettings() {
   const status = google.reading ? "同期中" : {
     "signed-out": google.clientId ? "未連携" : "クライアントIDの設定が必要",
     "authorizing": "認可を確認中", connected: "連携中",
-    expired: "再認可が必要", disconnecting: "連携解除中",
+    expired: "再認可が必要", "permission-required": "予定の読み書き権限が必要", disconnecting: "連携解除中",
   }[google.status];
   let controls;
   if (google.connected) {
     controls = '<div class="setting"><span>予定の最終取得</span><span>' +
       escape(google.lastRead ? new Date(google.lastRead).toLocaleString("ja-JP") : "未取得") + '</span></div>' +
+      '<div class="setting"><span>最終送信</span><span class="google-account">' +
+      escape(google.lastWrite ? google.lastWrite.method + " · " + google.lastWrite.calendar + " · " +
+        new Date(google.lastWrite.at).toLocaleString("ja-JP") : "未送信") + '</span></div>' +
       '<div class="setting"><button type="button" class="button" data-action="google-refresh"' + disabled + '>今すぐ同期</button></div>' +
       field("新規予定の既定の保存先", '<select data-setting="google-destination"' + disabled + '>' +
-        option("", "端末内", google.destination) +
+        (google.waitingForDestination ? '<option value="unavailable" disabled selected>設定済みのGoogle保存先を使えません</option>' : "") +
+        option("", "端末内", google.waitingForDestination ? undefined : google.destination) +
         google.destinations.map(({ id, name }) => option(id, "Google · " + name, google.destination)).join("") + "</select>") +
       google.calendars.map((calendar) => '<label class="setting calendar-google" style="' + eventColor(calendar.color) + '">' +
         '<span><span class="legend-mark"></span> ' + escape(calendar.name) +
@@ -289,7 +294,9 @@ function googleSettings() {
         (google.selected.includes(calendar.id) ? " checked" : "") + (canRead(calendar) ? disabled : " disabled") + '></label>').join("") +
       (google.jobs.length ? '<p>' + google.jobs.length + '件の変更が未同期です。</p>' +
         google.jobs.map((job) => '<div class="setting"><span>' + escape(job.draft.title) +
-          ' <small class="entry-meta">' + escape(job.conflict !== undefined ? "競合" : job.error || "送信待ち") + '</small></span>' +
+          ' <small class="entry-meta google-account">' +
+          escape((job.action === "delete" ? (job.series ? "シリーズ削除 · " : "削除 · ") : "") +
+            (job.error || "送信待ち")) + '</small></span>' +
           (job.conflict !== undefined ? '<button class="button" type="button" data-action="google-conflict" data-id="' +
             escape(job.mutation) + '">確認</button>' : "") + "</div>").join("") : "");
   } else {
@@ -298,10 +305,13 @@ function googleSettings() {
       '<button type="submit" class="button"' + disabled + '>設定を保存</button><p class="form-error" role="alert" hidden></p></form>' +
       (google.clientId ? '<div class="setting"><button type="button" class="button primary" data-action="' +
         (google.ready ? "google-connect" : "google-prepare") + '"' + disabled + ">" +
-        (google.preparing ? "認可を準備中" : google.ready ? "Googleで認可" : "認可の準備") + "</button></div>" : "");
+        (google.preparing ? "認可を準備中" : google.ready ?
+          (["expired", "permission-required"].includes(google.status) ? "Googleで再認可" : "Googleで認可") : "認可の準備") +
+        "</button></div>" : "");
   }
   return '<section class="calendar-card list-card"><h2>Googleカレンダー連携</h2>' +
     '<div class="setting" role="status"><span>接続状態</span><span>' + status + '</span></div>' +
+    '<div class="setting"><span>予定の書き込み権限</span><span>' + (google.writeGranted ? "付与済み" : "未確認") + '</span></div>' +
     (google.email ? '<div class="setting"><span>アカウント</span><span class="google-account">' + escape(google.email) + '</span></div>' : "") +
     controls + (google.clientId ? '<div class="setting"><button type="button" class="button danger" data-action="google-disconnect"' +
       disabled + '>' + (google.connected ? "連携を解除" : "端末内のGoogleデータを消去") + '</button></div>' : "") +
@@ -355,6 +365,7 @@ async function refresh() {
 
 function openDialog(title, content, isGoogle = false) {
   editingGoogle = undefined;
+  viewingGoogle = undefined;
   dialog.toggleAttribute("data-google-detail", isGoogle);
   dialog.innerHTML = '<header class="dialog-head"><h2 id="dialog-title">' + title + '</h2>' +
     '<button class="button icon-button" type="button" data-action="close" aria-label="閉じる">' + icon("close") +
@@ -383,12 +394,14 @@ function eventDialog(event, { duplicate = false } = {}) {
   const entry = event ? { ...event } : defaults;
   if (duplicate) entry.id = "";
   const original = entry.id && entry.source === "google" ? event : undefined;
+  const waitingForDestination = !entry.id && google?.waitingForDestination;
   const googleValue = (id) => "google:" + id;
   const destination = original ? googleValue(original.calendarId) : !entry.id && google?.destination
     ? googleValue(google.destination) : Object.hasOwn(calendars, entry.calendar) ? entry.calendar : "personal";
   const eventActions = entry.id ? '<div class="edit-actions"><button type="button" class="button" data-action="duplicate" data-id="' +
-    escape(entry.id) + '">複製</button><button type="button" class="button danger" data-action="delete-event" data-id="' +
-    escape(entry.id) + '">削除</button></div>' : "";
+    escape(entry.id) + '">複製</button>' +
+    (!original || original.deletable ? '<button type="button" class="button danger" data-action="' +
+      (original ? "delete-google" : "delete-event") + '" data-id="' + escape(entry.id) + '">削除</button>' : "") + '</div>' : "";
   openDialog(entry.id ? "予定を編集" : duplicate ? "予定を複製" : "予定を追加",
     '<form data-form="event" data-id="' + escape(entry.id) + '">' +
     field("タイトル", input("title", "text", entry.title, "required maxlength=\"120\"")) +
@@ -399,11 +412,13 @@ function eventDialog(event, { duplicate = false } = {}) {
     field("開始時刻", input("startTime", "time", entry.startTime)) + field("終了時刻", input("endTime", "time", entry.endTime)) +
     "</div>" + field("カレンダー", '<select name="calendar">' + (original
       ? option(destination, "Google · " + original.calendarName, destination)
-      : Object.entries(calendars).map(([id, name]) => option(id, name, destination)).join("") +
+      : (waitingForDestination ? '<option value="" selected>Google保存先の確認が必要</option>' : "") +
+        Object.entries(calendars).map(([id, name]) => option(id, name, waitingForDestination ? undefined : destination)).join("") +
         (!entry.id ? (google?.destinations ?? []).map(({ id, name }) =>
           option(googleValue(id), "Google · " + name, destination)).join("") : "")) + "</select>") +
     field("場所", input("location", "text", entry.location, 'maxlength="200"')) +
     field("メモ", '<textarea name="notes" rows="2" maxlength="2000">' + escape(entry.notes) + "</textarea>") +
+    (waitingForDestination ? "<p>Googleへ保存するには「その他」で再認可します。端末内に保存する場合は、一覧から選んでください。</p>" : "") +
     (original?.recurringEventId ? "<p>この回の予定だけに適用されます。</p>" : "") +
     (original?.syncStatus ? "<p>" + escape(original.syncStatus) + "</p>" : "") +
     formError + eventActions + formButtons("event", "保存") + "</form>", !!original);
@@ -417,7 +432,37 @@ function googleEventDialog(event) {
   openDialog("Googleの予定", '<dl class="google-event"><dt>タイトル</dt><dd>' + escape(event.title) + "</dd>" +
     description("カレンダー", event.calendarName) + description("開始", begin) +
     (!event.allDay || event.startDate !== event.endDate ? description(event.allDay ? "最終日" : "終了", end) : "") +
-    description("場所", event.location) + description("メモ", event.notes) + description("同期", event.syncStatus) + "</dl>", true);
+    description("場所", event.location) + description("メモ", event.notes) + description("同期", event.syncStatus) +
+    description("操作", event.permissionNote) + "</dl>" +
+    (event.editable || event.deletable ? '<div class="form-buttons">' +
+      (event.editable ? '<button type="button" class="button primary" data-action="edit-google">編集</button>' : "") +
+      (event.deletable ? '<button type="button" class="button danger" data-action="delete-google">削除</button>' : "") +
+      "</div>" : ""), true);
+  viewingGoogle = event;
+  if (event.deletable && event.recurringEventId) void google.prepareSeries(event).catch(() => {
+    // The series can still be staged and confirmed after its version becomes available.
+  });
+}
+
+function googleDeleteScope(event) {
+  openDialog("繰り返し予定を削除", '<p>' + escape(event.title) + " · " + escape(fullDate(event.startDate)) + "</p>" +
+    "<p>削除する範囲を選んでください。シリーズ全体を削除すると、このGoogleカレンダーの過去と今後の回も削除されます。</p>" +
+    '<div class="form-buttons"><button type="button" class="button" data-action="close">キャンセル</button>' +
+    '<button type="button" class="button danger" data-action="delete-google-instance">今回だけ削除</button>' +
+    '<button type="button" class="button danger" data-action="delete-google-series">シリーズ全体を削除</button></div>', true);
+  viewingGoogle = event;
+}
+
+async function deleteGoogleEvent(button, event, series = false) {
+  const buttons = [...dialog.querySelectorAll("button[data-action^=delete-google]")];
+  if (button.disabled) return;
+  buttons.forEach((control) => { control.disabled = true; });
+  try {
+    await google.change(event.calendarId, undefined, event, eventRange(), { remove: true, series });
+    updates?.postMessage("google-change");
+    announce("削除を保存しました。Googleへ自動で同期します。");
+    if (dialog.open && (viewingGoogle === event || editingGoogle === event)) dialog.close();
+  } finally { buttons.forEach((control) => { control.disabled = false; }); }
 }
 
 function googleConflictDialog(job) {
@@ -431,11 +476,14 @@ function googleConflictDialog(job) {
     ? projectGoogleEvent("", calendar, job.conflict) : job.conflict;
   const button = (choice, label) => '<button type="button" class="button" data-action="google-resolve-' + choice +
     '" data-id="' + escape(job.mutation) + '">' + label + "</button>";
-  const canApply = !!calendar && (job.action === "insert" || !job.conflict || job.conflict.restricted === false);
-  openDialog("Google予定の競合", '<dl class="google-event">' + details("手帖での変更", job.draft) +
-    (job.action === "delete" ? '<dt>操作</dt><dd>削除</dd>' : "") + details("Googleの現在の内容", remote) +
+  const canApply = !!calendar && (job.action === "delete" ? !!job.conflict?.etag :
+    job.action === "insert" || !job.conflict || job.conflict.restricted !== true);
+  openDialog(job.reviewSeries ? "シリーズ削除の確認" : "Google予定の競合",
+    '<dl class="google-event">' + details("手帖での変更", job.draft) +
+    (job.action === "delete" ? '<dt>操作</dt><dd>' + (job.series ? "シリーズ全体を削除" : "削除") + "</dd>" : "") +
+    details("Googleの現在の内容", remote) +
     '</dl><div class="form-buttons">' + button("google", "Google側を使う") +
-    (canApply ? button("local", job.action === "delete" ? "Google側も削除" :
+    (canApply ? button("local", job.action === "delete" ? (job.series ? "シリーズ全体を削除" : "Google側も削除") :
       !job.conflict || job.action === "insert" ? "別の予定として保存" : "手帖での編集を反映") : "") + "</div>", true);
 }
 
@@ -518,6 +566,7 @@ async function onSubmit(event) {
   try {
     if (!record.title) throw new Error("タイトルを入力してください。");
     if (form.dataset.form === "event") {
+      if (!values.calendar) throw new Error("Googleへ保存するには「その他」で再認可してください。端末内に保存する場合は保存先を選んでください。");
       const entry = { ...record, calendar: values.calendar, startDate: values.startDate, endDate: values.endDate,
         allDay: !!values.allDay, startTime: values.startTime || "09:00", endTime: values.endTime || "10:00",
         location: values.location.trim(), notes: values.notes.trim(), sample: false };
@@ -571,10 +620,23 @@ document.addEventListener("click", async (event) => {
       case "event": {
         const googleEvent = google?.events().find((record) => record.id === id);
         if (entry) eventDialog(entry);
-        else if (googleEvent?.editable) eventDialog(googleEvent);
         else if (googleEvent) googleEventDialog(googleEvent);
         break;
       }
+      case "edit-google":
+        if (viewingGoogle?.editable) eventDialog(viewingGoogle);
+        break;
+      case "delete-google": {
+        const source = viewingGoogle ?? editingGoogle;
+        if (!source?.deletable) break;
+        if (source.recurringEventId) googleDeleteScope(source);
+        else if (confirm("この予定をGoogleカレンダーから削除しますか？")) await deleteGoogleEvent(button, source);
+        break;
+      }
+      case "delete-google-instance":
+      case "delete-google-series":
+        if (viewingGoogle?.deletable) await deleteGoogleEvent(button, viewingGoogle, action === "delete-google-series");
+        break;
       case "duplicate": {
         const source = entry ?? editingGoogle;
         if (source) eventDialog(source, { duplicate: true });
@@ -614,19 +676,7 @@ document.addEventListener("click", async (event) => {
         break;
       case "delete-event":
       case "delete-task":
-        if (confirm(action === "delete-task" ? "このタスクを削除しますか？" : editingGoogle?.recurringEventId
-          ? "繰り返し予定のこの回だけを削除しますか？" : "この予定を削除しますか？")) {
-          const original = action === "delete-event" && editingGoogle?.id === id ? editingGoogle : undefined;
-          if (original) {
-            button.disabled = true;
-            try {
-              await google.change(original.calendarId, undefined, original, eventRange(), true);
-              updates?.postMessage("google-change");
-              announce("削除を保存しました。Googleへ自動で同期します。");
-              if (dialog.open) dialog.close();
-            } finally { button.disabled = false; }
-            break;
-          }
+        if (confirm(action === "delete-task" ? "このタスクを削除しますか？" : "この予定を削除しますか？")) {
           const list = action === "delete-event" ? "events" : "tasks";
           await save((planner) => { planner[list] = planner[list].filter((record) => record.id !== id); }, "削除しました");
           if (dialog.open) dialog.close();

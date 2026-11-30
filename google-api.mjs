@@ -14,17 +14,26 @@ const waitFor = (ms, signal) => new Promise((resolve, reject) => {
 });
 
 export class GoogleReadError extends Error {
-  constructor(message, status = 0, reason = "", retryAfter = 0) {
+  constructor(message, status = 0, reason = "", retryAfter = 0, method = "") {
     super(message);
     this.status = status;
     this.reason = reason;
     this.retryAfter = retryAfter;
+    this.method = method;
   }
 
   get reauthorize() {
     return this.status === 401 || this.reason === "insufficient_scope";
   }
   get retryable() { return this.status === 0 || this.status === 429 || this.status >= 500 || this.reason === "limited"; }
+}
+
+function responseErrorText(method, status, details, reasons) {
+  const reason = reasons.find((value) => typeof value === "string" && /^[\w-]{1,80}$/.test(value));
+  const text = typeof details?.message === "string"
+    ? details.message.replace(/(?:Bearer\s+\S+|ya29\.[\w.-]+|GOCSPX-[\w-]+)/gi, "［非表示］").replace(/\s+/g, " ").trim().slice(0, 220)
+    : "";
+  return method + " · HTTP " + status + (reason ? " (" + reason + ")" : "") + (text ? " " + text : "");
 }
 
 export function googleAPI({ fetcher = globalThis.fetch.bind(globalThis), wait = waitFor } = {}) {
@@ -49,22 +58,22 @@ export function googleAPI({ fetcher = globalThis.fetch.bind(globalThis), wait = 
           await wait(350 * 2 ** attempt, signal);
           continue;
         }
-        throw new GoogleReadError("Googleに接続できません。通信が戻ってから再取得してください。");
+        throw new GoogleReadError(method + " · Googleに接続できませんでした。通信が戻ると再試行します。", 0, "", 0, method);
       }
       if (response.ok) {
         if (response.status === 204 || method === "DELETE") return null;
         try { return await response.json(); }
-        catch { throw new GoogleReadError("Googleの応答を読み込めませんでした。"); }
+        catch { throw new GoogleReadError(method + " · Googleの応答を読み込めませんでした。", 0, "", 0, method); }
       }
       let details;
       try { details = (await response.json())?.error; } catch { /* The HTTP status is sufficient. */ }
       const reasons = [details?.errors, details?.details].filter(Array.isArray).flat().map((entry) => entry?.reason);
+      const diagnostic = responseErrorText(method, response.status, details, reasons);
       const limited = response.status === 429 || reasons.some((reason) => ["rateLimitExceeded", "userRateLimitExceeded"].includes(reason));
       const scopeRejected = response.status === 403 && reasons.some((reason) =>
         ["insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"].includes(reason));
       if (response.status === 401 || scopeRejected) {
-        throw new GoogleReadError("Googleの連携権限をもう一度確認してください。", response.status,
-          scopeRejected ? "insufficient_scope" : "");
+        throw new GoogleReadError(diagnostic, response.status, scopeRejected ? "insufficient_scope" : "", 0, method);
       }
       const hint = response.headers.get("Retry-After");
       const delay = Math.max(0, Number(hint && (/^\d+$/.test(hint) ? Number(hint) * 1000 : Date.parse(hint) - Date.now())) || 0);
@@ -75,8 +84,7 @@ export function googleAPI({ fetcher = globalThis.fetch.bind(globalThis), wait = 
           continue;
         }
       }
-      throw new GoogleReadError(limited ? "Googleへのリクエストが集中しています。時間をおいて再取得してください。"
-        : "Googleカレンダーの処理に失敗しました（HTTP " + response.status + "）。", response.status, limited ? "limited" : "", delay);
+      throw new GoogleReadError(diagnostic, response.status, limited ? "limited" : "", delay, method);
     }
   }
 
@@ -142,6 +150,19 @@ export function googleAPI({ fetcher = globalThis.fetch.bind(globalThis), wait = 
     getEvent(calendar, id, token, signal) {
       const url = new URL(calendarBase + eventPath(calendar.id, id));
       url.searchParams.set("fields", eventFields);
+      return read(url, token, signal);
+    },
+
+    async canEditCalendar(calendar, token, signal) {
+      const url = new URL(calendarBase + "/users/me/calendarList/" + encodeURIComponent(calendar.id));
+      url.searchParams.set("fields", "accessRole");
+      const record = await read(url, token, signal);
+      return canWrite({ role: record?.accessRole });
+    },
+
+    getSeries(calendar, id, token, signal) {
+      const url = new URL(calendarBase + eventPath(calendar.id, id));
+      url.searchParams.set("fields", eventFields + ",recurrence");
       return read(url, token, signal);
     },
 
@@ -229,7 +250,11 @@ export function projectGoogleEvent(account, calendar, event) {
     title: event.title, location: event.location, notes: event.notes, allDay: event.allDay,
     etag: event.etag, recurringEventId: event.recurringEventId,
     startSource: event.startSource, endSource: event.endSource,
-    editable: canWrite(calendar) && !!event.etag && event.restricted === false,
+    editable: canWrite(calendar) && !!event.etag && event.restricted !== true,
+    deletable: canWrite(calendar) && !!event.etag,
+    permissionNote: !canWrite(calendar) ? "読み取り専用カレンダーです。編集・削除はできません。"
+      : !event.etag ? "この予定の版情報がありません。「今すぐ同期」で再取得してください。"
+      : event.restricted === true ? "編集できない種類の予定です。" : "",
     startDate: start ? dayKey(start) : event.start,
     endDate: end ? dayKey(end) : plusDays(event.end, -1),
     startTime: start ? time(start) : "", endTime: end ? time(end) : "",

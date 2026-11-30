@@ -64,6 +64,20 @@ export function googleStore(database) {
   });
   return {
     read: (key) => read("google", key),
+    async usesGoogleByDefault() {
+      const saved = await read("google", "default-uses-google");
+      if (typeof saved === "boolean") return saved;
+      // Earlier releases saved defaults only inside each authorized account's profile.
+      return new Promise((resolve, reject) => {
+        const request = database.transaction("google").objectStore("google").openCursor();
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor || cursor.value?.destination) resolve(!!cursor);
+          else cursor.continue();
+        };
+        request.onerror = () => reject(request.error);
+      });
+    },
     outbox: async (key) => (await read("googleOutbox", key)) ?? [],
     updateOutbox(key, change) {
       return new Promise((resolve, reject) => {
@@ -88,6 +102,12 @@ export function googleStore(database) {
     },
     put(key, value) {
       return changeGoogleStore(database, (store) => store.put(value, key));
+    },
+    putDestination(key, profile) {
+      return changeGoogleStore(database, (store) => {
+        store.put(profile, key);
+        store.put(!!profile.destination, "default-uses-google");
+      });
     },
     clear(clientId) {
       return changeGoogleStore(database, (store) => {
