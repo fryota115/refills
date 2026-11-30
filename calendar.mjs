@@ -53,7 +53,7 @@ export function monthWeeks(key, firstDay) {
 }
 
 export function lastVisibleDay(event) {
-  if (!event.allDay && event.endTime === "00:00" && event.endDate > event.startDate) {
+  if (!event.allDay && (event.endsAtMidnight ?? (event.endTime === "00:00")) && event.endDate > event.startDate) {
     return plusDays(event.endDate, -1);
   }
   return event.endDate;

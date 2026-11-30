@@ -1,7 +1,8 @@
 const cachePrefix = "hibi-techou-shell-";
-const cacheName = cachePrefix + "1";
+const cacheName = cachePrefix + "3";
 const appFiles = [
   "./", "styles.css", "app.mjs", "calendar.mjs", "storage.mjs",
+  "google-auth.mjs", "google-api.mjs", "google-calendar.mjs",
   "manifest.webmanifest", "icon-192.png", "icon-512.png",
 ].map((file) => new URL(file, self.registration.scope).href);
 
@@ -14,6 +15,10 @@ self.addEventListener("install", (event) => {
     }
     await Promise.all(responses.map((response, index) => cache.put(appFiles[index], response)));
   })());
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data === "apply-update") event.waitUntil(self.skipWaiting());
 });
 
 self.addEventListener("activate", (event) => {

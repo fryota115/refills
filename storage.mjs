@@ -1,19 +1,27 @@
 import { dayKey, seed } from "./calendar.mjs";
 
-export function openStorage() {
+export function openStorage(factory = indexedDB) {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open("hibi-techou", 1);
-    request.onupgradeneeded = () => {
-      const documents = request.result.createObjectStore("documents");
-      documents.put(seed(dayKey()), "planner");
+    const request = factory.open("hibi-techou", 2);
+    let blocked = false;
+    request.onupgradeneeded = ({ oldVersion }) => {
+      if (oldVersion === 0) {
+        const documents = request.result.createObjectStore("documents");
+        documents.put(seed(dayKey()), "planner");
+      }
+      if (oldVersion < 2) request.result.createObjectStore("google");
     };
     request.onsuccess = () => {
       const database = request.result;
+      if (blocked) { database.close(); return; }
       database.onversionchange = () => database.close();
       resolve(database);
     };
     request.onerror = () => reject(request.error);
-    request.onblocked = () => reject(new Error("手帖を開いている他の画面を閉じてください。"));
+    request.onblocked = () => {
+      blocked = true;
+      reject(new Error("手帖を開いている他の画面を閉じてください。"));
+    };
   });
 }
 
@@ -44,5 +52,35 @@ export function updatePlanner(database, mutate) {
     };
     transaction.oncomplete = () => resolve(planner);
     transaction.onabort = () => reject(failure || transaction.error || new Error("保存できませんでした。"));
+  });
+}
+
+export function googleStore(database) {
+  return {
+    read(key) {
+      return new Promise((resolve, reject) => {
+        const request = database.transaction("google").objectStore("google").get(key);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    },
+    put(key, value) {
+      return changeGoogleStore(database, (store) => store.put(value, key));
+    },
+    clear(clientId) {
+      return changeGoogleStore(database, (store) => {
+        store.clear();
+        if (clientId) store.put(clientId, "client");
+      });
+    },
+  };
+}
+
+function changeGoogleStore(database, change) {
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction("google", "readwrite");
+    change(transaction.objectStore("google"));
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error || new Error("Googleの取得データを保存できませんでした。"));
   });
 }

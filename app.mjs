@@ -1,7 +1,9 @@
 import {
   calendars, dateOf, dayKey, eventOrder, eventsOn, monthWeeks, move, plusDays, validEvent, weekDays, weekLayout, weekdays,
 } from "./calendar.mjs";
-import { openStorage, readPlanner, updatePlanner } from "./storage.mjs";
+import { googleStore, openStorage, readPlanner, updatePlanner } from "./storage.mjs";
+import { canRead } from "./google-api.mjs";
+import { GoogleCalendarReader } from "./google-calendar.mjs";
 
 const app = document.querySelector("#app");
 const main = document.querySelector("#main");
@@ -27,6 +29,8 @@ const state = {
 };
 const updates = "BroadcastChannel" in window ? new BroadcastChannel("hibi-techou-updates") : null;
 let noticeTimer;
+let google;
+let waitingWorker;
 
 const escape = (value) => String(value).replace(/[&<>"']/g, (character) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
@@ -43,8 +47,26 @@ const fullDate = (key) => dateOf(key).getFullYear() + "年" + labelDate(key) + "
 const dayClass = (key) => ({ 0: "sunday", 6: "saturday" })[dateOf(key).getDay()] || "";
 const todayClass = (key) => key === state.today ? " is-today" : "";
 const selectedClass = (key) => key === state.date ? " is-selected" : "";
-const visibleEvents = () => state.data.events.filter((event) => !state.data.settings.hidden.includes(event.calendar));
+const visibleEvents = () => state.data.events.filter((event) => !state.data.settings.hidden.includes(event.calendar))
+  .concat(google?.events() ?? []);
+const searchableEvents = () => state.data.events.concat(google?.events() ?? []);
 const dueTasks = (key) => state.data.tasks.filter((task) => task.due === key && !task.done);
+
+function eventRange() {
+  const firstDay = state.data.settings.firstDay;
+  const page = calendarTab() ? state.view : state.lastCalendar;
+  const days = page === "month" ? monthWeeks(state.date, firstDay).flat()
+    : page === "week" ? weekDays(state.date, firstDay) : [state.date];
+  return { start: days[0], end: plusDays(days.at(-1), 1) };
+}
+
+function eventColor(color) {
+  if (!/^#[0-9a-f]{6}$/i.test(color)) return "";
+  const parts = color.slice(1).match(/../g).map((component) => Number.parseInt(component, 16));
+  const factor = Math.min(1, 124 / Math.max(1, ...parts));
+  const ink = parts.map((part) => Math.round(part * factor).toString(16).padStart(2, "0")).join("");
+  return "--tone:#" + ink + ";--tint:color-mix(in srgb," + color + " 17%,white);";
+}
 
 function announce(message) {
   clearTimeout(noticeTimer);
@@ -130,7 +152,7 @@ function monthCalendar(events) {
       return '<div class="month-week">' + days.map((key, col) => dateButton(key, state.date.slice(0, 7), col)).join("") +
         entries.map(({ event, row, firstColumn, lastColumn, band }) =>
           '<button type="button" class="month-event calendar-' + event.calendar + (band ? " band" : "") +
-          '" style="grid-row:' + (row + 2) + ";grid-column:" + (firstColumn + 1) + "/" + (lastColumn + 2) +
+          '" style="' + eventColor(event.color) + "grid-row:" + (row + 2) + ";grid-column:" + (firstColumn + 1) + "/" + (lastColumn + 2) +
           '" data-action="event" data-id="' + escape(event.id) + '" title="' + escape(event.title) + '">' +
           escape(event.title) + "</button>").join("") +
         overflow.map((count, col) => count
@@ -149,9 +171,10 @@ function eventTime(event, day) {
 
 function eventRow(event, day, showCalendar = false) {
   return '<button type="button" class="entry calendar-' + event.calendar + '" data-action="event" data-id="' +
-    escape(event.id) + '"><span class="entry-mark"></span><span class="entry-time">' + eventTime(event, day) +
+    escape(event.id) + '" style="' + eventColor(event.color) + '"><span class="entry-mark"></span><span class="entry-time">' + eventTime(event, day) +
     '</span><span class="entry-title">' + escape(event.title) + (showCalendar
-      ? '<span class="entry-meta">' + calendars[event.calendar] + (event.sample ? " · サンプル" : "") + "</span>" : "") +
+      ? '<span class="entry-meta">' + escape(event.source === "google" ? "Google · " + event.calendarName : calendars[event.calendar]) +
+        (event.sample ? " · サンプル" : "") + "</span>" : "") +
     "</span></button>";
 }
 
@@ -235,8 +258,45 @@ function settingsScreen() {
       (settings.hidden.includes(id) ? "" : " checked") + "></div>").join("") +
     (state.data.events.some((event) => event.sample)
       ? '<h2>サンプル予定</h2><div class="setting"><button type="button" class="button" data-action="clear-samples">サンプル予定を消去</button></div>' : "") +
-    '</section><section class="calendar-card list-card install-card"><h2>ホーム画面に追加</h2>' +
+    '</section>' + googleSettings() +
+    (waitingWorker ? '<section class="calendar-card list-card"><div class="setting"><button type="button" class="button" data-action="app-update">更新版を反映</button></div></section>' : "") +
+    '<section class="calendar-card list-card install-card"><h2>ホーム画面に追加</h2>' +
     '<p>iPhoneのSafariでこのページを開き、共有メニューで「ホーム画面に追加」を選びます。予定を登録するときは、ホーム画面のアイコンから開いてください。</p></section>';
+}
+
+function googleSettings() {
+  if (!google) return "";
+  const busy = google.preparing || google.reading || ["authorizing", "disconnecting"].includes(google.status);
+  const disabled = busy ? " disabled" : "";
+  const status = google.reading ? "取得中" : {
+    "signed-out": google.clientId ? "未連携" : "クライアントIDの設定が必要",
+    "authorizing": "認可を確認中", connected: "連携中",
+    expired: "再認可が必要", disconnecting: "連携解除中",
+  }[google.status];
+  let controls;
+  if (google.connected) {
+    controls = '<div class="setting"><span>予定の最終取得</span><span>' +
+      escape(google.lastRead ? new Date(google.lastRead).toLocaleString("ja-JP") : "未取得") + '</span></div>' +
+      '<div class="setting"><button type="button" class="button" data-action="google-refresh"' + disabled + '>再取得</button></div>' +
+      google.calendars.map((calendar) => '<label class="setting calendar-google" style="' + eventColor(calendar.color) + '">' +
+        '<span><span class="legend-mark"></span> ' + escape(calendar.name) +
+        (canRead(calendar) ? "" : ' <small class="entry-meta">予定の閲覧不可</small>') +
+        '</span><input type="checkbox" data-setting="google-calendar" data-calendar="' + escape(calendar.id) + '"' +
+        (google.selected.includes(calendar.id) ? " checked" : "") + (canRead(calendar) ? disabled : " disabled") + '></label>').join("");
+  } else {
+    controls = '<form data-form="google-config">' +
+      field("ウェブ用 OAuth クライアントID", input("clientId", "text", google.clientId, 'required autocapitalize="off" spellcheck="false"')) +
+      '<button type="submit" class="button"' + disabled + '>設定を保存</button><p class="form-error" role="alert" hidden></p></form>' +
+      (google.clientId ? '<div class="setting"><button type="button" class="button primary" data-action="' +
+        (google.ready ? "google-connect" : "google-prepare") + '"' + disabled + ">" +
+        (google.preparing ? "認可を準備中" : google.ready ? "Googleで認可" : "認可の準備") + "</button></div>" : "");
+  }
+  return '<section class="calendar-card list-card"><h2>Googleカレンダー連携</h2>' +
+    '<div class="setting" role="status"><span>接続状態</span><span>' + status + '</span></div>' +
+    (google.email ? '<div class="setting"><span>アカウント</span><span class="google-account">' + escape(google.email) + '</span></div>' : "") +
+    controls + (google.clientId ? '<div class="setting"><button type="button" class="button danger" data-action="google-disconnect"' +
+      disabled + '>' + (google.connected ? "連携を解除" : "端末内のGoogleデータを消去") + '</button></div>' : "") +
+    (google.error ? '<p class="google-error" role="alert">' + escape(google.error) + "</p>" : "") + "</section>";
 }
 
 function render() {
@@ -251,6 +311,7 @@ function chooseDate(key) {
   state.date = key;
   if (!calendarTab()) state.view = state.lastCalendar;
   render();
+  void google?.refresh(eventRange());
 }
 
 function chooseTab(next) {
@@ -259,6 +320,8 @@ function chooseTab(next) {
   state.view = next;
   if (calendarTab()) state.lastCalendar = next;
   render();
+  if (calendarTab()) void google?.refresh(eventRange());
+  if (next === "settings") void google?.prepare();
 }
 
 async function save(mutate, feedback) {
@@ -281,7 +344,8 @@ async function refresh() {
   }
 }
 
-function openDialog(title, content) {
+function openDialog(title, content, isGoogle = false) {
+  dialog.toggleAttribute("data-google-detail", isGoogle);
   dialog.innerHTML = '<header class="dialog-head"><h2 id="dialog-title">' + title + '</h2>' +
     '<button class="button icon-button" type="button" data-action="close" aria-label="閉じる">' + icon("close") +
     "</button></header>" + content;
@@ -324,6 +388,16 @@ function eventDialog(event, { duplicate = false } = {}) {
     formError + eventActions + formButtons("event", "保存") + "</form>");
 }
 
+function googleEventDialog(event) {
+  const description = (label, text) => text ? "<dt>" + label + "</dt><dd>" + escape(text) + "</dd>" : "";
+  const begin = fullDate(event.startDate) + " " + (event.allDay ? "終日" : event.startTime);
+  const end = fullDate(event.endDate) + (event.allDay ? "" : " " + event.endTime);
+  openDialog("Googleの予定", '<dl class="google-event"><dt>タイトル</dt><dd>' + escape(event.title) + "</dd>" +
+    description("カレンダー", event.calendarName) + description("開始", begin) +
+    (!event.allDay || event.startDate !== event.endDate ? description(event.allDay ? "最終日" : "終了", end) : "") +
+    description("場所", event.location) + description("メモ", event.notes) + "</dl>", true);
+}
+
 function taskDialog(task) {
   openDialog(task ? "タスクを編集" : "タスクを追加", '<form data-form="task" data-id="' + escape(task?.id || "") + '">' +
     field("タイトル", input("title", "text", task?.title || "", 'required maxlength="120"')) +
@@ -345,7 +419,7 @@ function search(value) {
     results.innerHTML = "";
     return;
   }
-  const matches = [...state.data.events].sort(eventOrder).filter((event) => [event.title, event.location, event.notes]
+  const matches = searchableEvents().sort(eventOrder).filter((event) => [event.title, event.location, event.notes]
     .some((text) => text.normalize("NFKC").toLocaleLowerCase("ja").includes(query)));
   results.innerHTML = matches.length ? matches.map((event) =>
     '<div class="search-result"><span>' + fullDate(event.startDate) + "</span>" +
@@ -372,6 +446,21 @@ async function onSubmit(event) {
   if (!form) return;
   event.preventDefault();
   const values = Object.fromEntries(new FormData(form));
+  if (form.dataset.form === "google-config") {
+    const saveConfig = form.querySelector('button[type="submit"]');
+    if (saveConfig.disabled) return;
+    saveConfig.disabled = true;
+    try {
+      await google.configure(values.clientId);
+    } catch (error) {
+      const message = form.querySelector(".form-error");
+      message.textContent = error.message;
+      message.hidden = false;
+    } finally {
+      saveConfig.disabled = false;
+    }
+    return;
+  }
   if (form.dataset.form === "jump") {
     dialog.close();
     chooseDate(values.date);
@@ -426,12 +515,28 @@ document.addEventListener("click", async (event) => {
       case "jump": jumpDialog(); break;
       case "search": searchDialog(); break;
       case "add": eventDialog(); break;
-      case "event": if (entry) eventDialog(entry); break;
+      case "event": {
+        const googleEvent = google?.events().find((record) => record.id === id);
+        if (entry) eventDialog(entry);
+        else if (googleEvent) googleEventDialog(googleEvent);
+        break;
+      }
       case "duplicate": if (entry) eventDialog(entry, { duplicate: true }); break;
       case "add-task": taskDialog(); break;
       case "task": if (task) taskDialog(task); break;
       case "close": dialog.close(); break;
       case "filter": await save((planner) => setFilter(planner, calendar)); break;
+      case "google-prepare": await google?.prepare(); break;
+      case "google-connect": await google?.connect(eventRange()); break;
+      case "google-refresh": await google?.refresh(eventRange(), { calendars: true, force: true }); break;
+      case "google-disconnect":
+        if (confirm("この端末に保存したGoogleの取得データと選択設定を消去しますか？")) {
+          const operation = google?.disconnect();
+          updates?.postMessage("google-disconnected");
+          await operation;
+        }
+        break;
+      case "app-update": waitingWorker?.postMessage("apply-update"); break;
       case "toggle-task":
         await save((planner) => {
           const stored = planner.tasks.find((record) => record.id === id);
@@ -474,12 +579,17 @@ dialog.addEventListener("input", (event) => {
 document.addEventListener("change", async (event) => {
   const { setting, calendar } = event.target.dataset;
   if (!setting) return;
+  if (setting === "google-calendar") {
+    await google?.select(calendar, event.target.checked, eventRange());
+    return;
+  }
   try {
     await save((planner) => {
       if (setting === "filter") setFilter(planner, calendar);
       if (setting === "firstDay") planner.settings.firstDay = Number(event.target.value);
       if (setting === "largeText") planner.settings.largeText = event.target.checked;
     });
+    if (setting === "firstDay") void google?.refresh(eventRange());
   } catch {
     announce("設定を保存できませんでした。");
     render();
@@ -508,13 +618,35 @@ main.addEventListener("click", (event) => {
   event.stopImmediatePropagation();
 }, true);
 
-updates?.addEventListener("message", refresh);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+updates?.addEventListener("message", (event) => {
+  if (event.data === "google-disconnected") google?.remoteDisconnect();
+  else if (event.data === "changed") void refresh();
+});
+const resumed = async () => {
+  if (!state.data || document.hidden) return;
+  await refresh();
+  await google?.refresh(eventRange(), { calendars: true, force: true });
+};
+document.addEventListener("visibilitychange", resumed);
+window.addEventListener("pageshow", (event) => { if (event.persisted) void resumed(); });
+window.addEventListener("online", resumed);
 
 try {
   state.database = await openStorage();
   state.data = await readPlanner(state.database);
+  google = new GoogleCalendarReader({ store: googleStore(state.database), onChange: () => {
+    render();
+    if (!google.connected && dialog.hasAttribute("data-google-detail")) {
+      if (dialog.open) dialog.close();
+      dialog.replaceChildren();
+    }
+    const searchInput = dialog.querySelector('input[name="query"]');
+    if (dialog.open && searchInput) search(searchInput.value);
+  } });
+  try { await google.initialize(); }
+  catch { announce("Google連携の端末設定を読み込めませんでした。"); }
   render();
+  void google.refresh(eventRange());
 } catch {
   app.removeAttribute("aria-busy");
   main.innerHTML = '<section class="calendar-card list-card"><h1>手帖を開けませんでした</h1>' +
@@ -523,5 +655,18 @@ try {
 }
 
 if ("serviceWorker" in navigator && window.isSecureContext) {
-  navigator.serviceWorker.register("./service-worker.js").catch((error) => console.error("Offline setup failed", error));
+  let activeWorker = navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    const nextWorker = navigator.serviceWorker.controller;
+    if (activeWorker && nextWorker && activeWorker !== nextWorker) location.reload();
+    activeWorker = nextWorker;
+  });
+  navigator.serviceWorker.register("./service-worker.js").then((registration) => {
+    const updateBanner = () => {
+      waitingWorker = navigator.serviceWorker.controller ? registration.waiting : null;
+      if (waitingWorker && state.data) render();
+    };
+    updateBanner();
+    registration.addEventListener("updatefound", () => registration.installing?.addEventListener("statechange", updateBanner));
+  }).catch(() => announce("オフラインで開くための準備ができませんでした。"));
 }

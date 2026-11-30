@@ -123,6 +123,7 @@ h1, h2, p { margin: 0; }
 .calendar-personal { --tone: #32624d; --tint: #e6f0e8; }
 .calendar-family { --tone: #8a572d; --tint: #faf0e3; }
 .calendar-outing { --tone: #715185; --tint: #f2ebf7; }
+.calendar-google { --tone: #31568c; --tint: #eaf0fa; }
 .month-event {
   z-index: 1; align-self: start; min-width: 0; max-width: 100%; min-height: 20px; line-height: 1.2;
   color: var(--tone); text-align: left; font-size: .8125rem; font-weight: 650;
@@ -174,6 +175,11 @@ h1, h2, p { margin: 0; }
 .task-title { text-align: left; min-width: 0; flex: 1; min-height: 35px; padding: .2rem; overflow-wrap: anywhere; }
 .done { text-decoration: line-through; color: var(--muted); }
 .install-card p { color: var(--muted); font-size: .9rem; line-height: 1.7; }
+.google-error { color: var(--red); line-height: 1.5; white-space: pre-line; overflow-wrap: anywhere; }
+.google-account { overflow-wrap: anywhere; }
+.google-event { margin: 0; padding: 1rem; overflow-wrap: anywhere; }
+.google-event dt { color: var(--muted); font-size: .875rem; margin: .5rem 0 .25rem; }
+.google-event dd { margin: 0 0 .75rem; white-space: pre-wrap; }
 
 dialog {
   width: min(530px, calc(100% - 24px)); max-height: min(740px, calc(100% - 24px)); padding: 0; color: var(--ink);
